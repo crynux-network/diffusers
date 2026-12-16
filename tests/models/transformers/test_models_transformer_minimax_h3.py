@@ -19,7 +19,7 @@ from diffusers import MiniMaxH3Transformer3DModel
 from diffusers.models.transformers.transformer_minimax_h3 import MiniMaxH3TransformerOutput
 from diffusers.utils.torch_utils import randn_tensor
 
-from ...testing_utils import enable_full_determinism, torch_device
+from ...testing_utils import enable_full_determinism, require_accelerate, require_accelerator, torch_device
 from ..testing_utils import (
     AttentionTesterMixin,
     BaseModelTesterConfig,
@@ -171,6 +171,41 @@ class TestMiniMaxH3Transformer(MiniMaxH3TransformerTesterConfig, ModelTesterMixi
         assert output.audio_sample.shape == (2, NUM_AUDIO_TOKENS, self.get_init_dict()["audio_in_channels"])
         torch.testing.assert_close(output.sample, output_tuple[0])
         torch.testing.assert_close(output.audio_sample, output_tuple[1])
+
+    @require_accelerate
+    @require_accelerator
+    def test_sharded_packed_sequence_across_devices(self):
+        from accelerate.hooks import attach_align_device_hook_on_blocks
+
+        torch.manual_seed(0)
+        ref_model = self.model_class(**self.get_init_dict()).to(torch_device).eval()
+        torch.manual_seed(0)
+        sharded_model = self.model_class(**self.get_init_dict()).eval()
+
+        execution_device = {
+            "proj_in": torch.device(torch_device),
+            "audio_proj_in": torch.device(torch_device),
+            "time_embedder": torch.device(torch_device),
+            "rope": torch.device(torch_device),
+            "transformer_blocks.0": torch.device(torch_device),
+            "context_embedder": torch.device("cpu"),
+            "token_refiner": torch.device("cpu"),
+            "transformer_blocks.1": torch.device("cpu"),
+            "norm_out": torch.device("cpu"),
+            "proj_out": torch.device("cpu"),
+            "audio_proj_out": torch.device("cpu"),
+        }
+        for module_name, device in execution_device.items():
+            sharded_model.get_submodule(module_name).to(device)
+        attach_align_device_hook_on_blocks(sharded_model, execution_device=execution_device, offload=False)
+
+        inputs = self.get_dummy_inputs()
+        with torch.no_grad():
+            expected = ref_model(**inputs)
+            actual = sharded_model(**inputs)
+
+        torch.testing.assert_close(actual.sample, expected.sample, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(actual.audio_sample, expected.audio_sample, atol=1e-5, rtol=1e-5)
 
 
 class TestMiniMaxH3TransformerMemory(MiniMaxH3TransformerTesterConfig, MemoryTesterMixin):

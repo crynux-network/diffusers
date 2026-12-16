@@ -20,7 +20,7 @@ from diffusers import MiniMaxH3ImageTransformer2DModel
 from diffusers.models.modeling_outputs import Transformer2DModelOutput
 from diffusers.utils.torch_utils import randn_tensor
 
-from ...testing_utils import enable_full_determinism, torch_device
+from ...testing_utils import enable_full_determinism, require_accelerate, require_accelerator, torch_device
 from ..testing_utils import (
     AttentionTesterMixin,
     BaseModelTesterConfig,
@@ -173,6 +173,38 @@ class TestMiniMaxH3ImageTransformer(MiniMaxH3ImageTransformerTesterConfig, Model
 
         with torch.no_grad(), pytest.raises(IndexError):
             model(**{**self.get_dummy_inputs(), "pdd_step_index": 3})
+
+    @require_accelerate
+    @require_accelerator
+    def test_sharded_packed_sequence_across_devices(self):
+        from accelerate.hooks import attach_align_device_hook_on_blocks
+
+        torch.manual_seed(0)
+        ref_model = self.model_class(**self.get_init_dict()).to(torch_device).eval()
+        torch.manual_seed(0)
+        sharded_model = self.model_class(**self.get_init_dict()).eval()
+
+        execution_device = {
+            "proj_in": torch.device(torch_device),
+            "time_embedder": torch.device(torch_device),
+            "rope": torch.device(torch_device),
+            "transformer_blocks.0": torch.device(torch_device),
+            "context_embedder": torch.device("cpu"),
+            "token_refiner": torch.device("cpu"),
+            "transformer_blocks.1": torch.device("cpu"),
+            "norm_out": torch.device("cpu"),
+            "pdd_proj_out": torch.device("cpu"),
+        }
+        for module_name, device in execution_device.items():
+            sharded_model.get_submodule(module_name).to(device)
+        attach_align_device_hook_on_blocks(sharded_model, execution_device=execution_device, offload=False)
+
+        inputs = self.get_dummy_inputs()
+        with torch.no_grad():
+            expected = ref_model(**inputs)
+            actual = sharded_model(**inputs)
+
+        torch.testing.assert_close(actual.sample, expected.sample, atol=1e-5, rtol=1e-5)
 
 
 class TestMiniMaxH3ImageTransformerMemory(MiniMaxH3ImageTransformerTesterConfig, MemoryTesterMixin):

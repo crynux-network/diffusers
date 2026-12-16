@@ -98,7 +98,7 @@ def _determine_device_map(
         if device_map != "sequential":
             max_memory = get_balanced_memory(
                 model,
-                dtype=torch_dtype,
+                dtype=target_dtype,
                 low_zero=(device_map == "balanced_low_0"),
                 max_memory=max_memory,
                 **device_map_kwargs,

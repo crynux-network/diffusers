@@ -27,12 +27,15 @@ from huggingface_hub import ModelCard, delete_repo, snapshot_download, try_to_lo
 from huggingface_hub.utils import HfHubHTTPError, is_jinja_available
 from safetensors.torch import save_file
 
+from diffusers import BitsAndBytesConfig
 from diffusers.models import FluxTransformer2DModel, SD3Transformer2DModel, UNet2DConditionModel
-from diffusers.models.model_loading_utils import _load_shard_file_tp
+from diffusers.models.model_loading_utils import _determine_device_map, _load_shard_file_tp
+from diffusers.quantizers.bitsandbytes.bnb_quantizer import BnB4BitDiffusersQuantizer
 
 from ..others.test_utils import TOKEN, USER, is_staging_test
 from ..testing_utils import (
     CaptureLogger,
+    require_accelerate,
     require_torch_accelerator,
     torch_device,
 )
@@ -332,6 +335,39 @@ class TestModelUtils:
             model.save_pretrained(path, max_shard_size="100MB")
             reloaded = UNet2DModel.from_pretrained(path, variant=variant)
             assert all(torch.equal(p1, p2) for p1, p2 in zip(model.parameters(), reloaded.parameters()))
+
+    @require_accelerate
+    def test_determine_device_map_balances_quantized_dtype(self):
+        from accelerate.utils.modeling import compute_module_sizes
+
+        with torch.device("meta"):
+            model = SD3Transformer2DModel(
+                sample_size=8,
+                patch_size=2,
+                in_channels=4,
+                num_layers=8,
+                attention_head_dim=8,
+                num_attention_heads=2,
+                joint_attention_dim=16,
+                caption_projection_dim=16,
+                pooled_projection_dim=16,
+                out_channels=4,
+                pos_embed_max_size=8,
+            )
+
+        quantizer = BnB4BitDiffusersQuantizer(BitsAndBytesConfig(load_in_4bit=True))
+        bf16_size = compute_module_sizes(model, dtype=torch.bfloat16)[""]
+        max_memory = {0: bf16_size, 1: bf16_size}
+
+        device_map = _determine_device_map(
+            model,
+            device_map="auto",
+            max_memory=max_memory,
+            torch_dtype=torch.bfloat16,
+            hf_quantizer=quantizer,
+        )
+
+        assert set(device_map.values()) == {0, 1}
 
 
 @is_staging_test

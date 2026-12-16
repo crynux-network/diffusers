@@ -675,9 +675,13 @@ class MiniMaxH3Transformer3DModel(
         text_embeds = self.token_refiner(text_embeds)
 
         hidden_states = text_embeds.new_zeros((text_embeds.shape[0], sequence_length, text_embeds.shape[-1]))
-        hidden_states = hidden_states.index_copy(1, text_indices, text_embeds)
-        hidden_states = hidden_states.index_copy(1, video_indices, video_embeds.to(text_embeds.dtype))
-        hidden_states = hidden_states.index_copy(1, audio_indices, audio_embeds.to(text_embeds.dtype))
+        hidden_states = hidden_states.index_copy(1, text_indices.to(hidden_states.device), text_embeds)
+        hidden_states = hidden_states.index_copy(
+            1, video_indices.to(hidden_states.device), video_embeds.to(hidden_states.device, text_embeds.dtype)
+        )
+        hidden_states = hidden_states.index_copy(
+            1, audio_indices.to(hidden_states.device), audio_embeds.to(hidden_states.device, text_embeds.dtype)
+        )
 
         # 2. One timestep embedding per distinct noise level. `temb` is shared by all AdaLN projections, which are
         # bfloat16 in the checkpoint while `time_embedder` is float32, so it stays at the time embedder's precision:
@@ -700,8 +704,10 @@ class MiniMaxH3Transformer3DModel(
         # `_keep_in_fp32_modules`, so they stay float32 while the block stack runs in the requested `torch_dtype`;
         # align the activation with their parameter dtype.
         hidden_states = self.norm_out(hidden_states, temb, timestep_indices).to(get_parameter_dtype(self.proj_out))
-        video_output = self.proj_out(hidden_states).index_select(1, video_indices)
-        audio_output = self.audio_proj_out(hidden_states).index_select(1, audio_indices)
+        video_output = self.proj_out(hidden_states)
+        video_output = video_output.index_select(1, video_indices.to(video_output.device))
+        audio_output = self.audio_proj_out(hidden_states)
+        audio_output = audio_output.index_select(1, audio_indices.to(audio_output.device))
 
         if not return_dict:
             return (video_output, audio_output)

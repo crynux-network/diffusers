@@ -605,8 +605,10 @@ class MiniMaxH3ImageTransformer2DModel(ModelMixin, ConfigMixin, AttentionMixin):
         text_embeds = self.token_refiner(text_embeds)
 
         hidden_states = text_embeds.new_zeros((text_embeds.shape[0], sequence_length, text_embeds.shape[-1]))
-        hidden_states = hidden_states.index_copy(1, text_indices, text_embeds)
-        hidden_states = hidden_states.index_copy(1, image_indices, image_embeds.to(text_embeds.dtype))
+        hidden_states = hidden_states.index_copy(1, text_indices.to(hidden_states.device), text_embeds)
+        hidden_states = hidden_states.index_copy(
+            1, image_indices.to(hidden_states.device), image_embeds.to(hidden_states.device, text_embeds.dtype)
+        )
 
         # 2. One timestep embedding per distinct noise level. `temb` stays at the time embedder's precision: each
         # AdaLN module applies its own activation to it and casts to its projection's dtype afterwards.
@@ -628,7 +630,8 @@ class MiniMaxH3ImageTransformer2DModel(ModelMixin, ConfigMixin, AttentionMixin):
         # the block stack runs in the requested `torch_dtype`; align the activation with their parameter dtype.
         proj_out = self.pdd_proj_out[pdd_step_index]
         hidden_states = self.norm_out(hidden_states, temb, timestep_indices).to(get_parameter_dtype(proj_out))
-        output = proj_out(hidden_states).index_select(1, image_indices)
+        output = proj_out(hidden_states)
+        output = output.index_select(1, image_indices.to(output.device))
 
         if not return_dict:
             return (output,)
