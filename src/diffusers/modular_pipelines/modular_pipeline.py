@@ -2692,7 +2692,7 @@ class ModularPipeline(ConfigMixin, PushToHubMixin):
             component = self.components.get(name)
             if component is None:
                 continue
-            if is_accelerate_available() and isinstance(component, torch.nn.Module) and hasattr(component, "_hf_hook"):
+            if is_accelerate_available() and isinstance(component, torch.nn.Module):
                 from accelerate.hooks import remove_hook_from_module
 
                 remove_hook_from_module(component, recurse=True)

@@ -402,9 +402,15 @@ class TestModularLoadComponentsOrderBalancedAndErrors:
         vae_dir = tmp_path / "vae"
         vae.save_pretrained(vae_dir)
 
+        from accelerate.hooks import AlignDevicesHook, add_hook_to_module
+
         pipe = self._make_empty_modular_pipe()
         auto_mod = AutoencoderKLModelStub()
-        auto_mod.hf_device_map = {"layers.0": 0}
+        auto_mod.layer0 = torch.nn.Linear(2, 2)
+        add_hook_to_module(auto_mod.layer0, AlignDevicesHook(execution_device="cpu"))
+        assert not hasattr(auto_mod, "_hf_hook")
+        assert hasattr(auto_mod.layer0, "_hf_hook")
+        auto_mod.hf_device_map = {"layer0": 0}
         spec_auto = ComponentSpec(name="transformer", type_hint=AutoencoderKLModelStub, pretrained_model_name_or_path="x")
         spec_vae = ComponentSpec(name="vae", type_hint=AutoencoderKL, pretrained_model_name_or_path=str(vae_dir))
         spec_auto.load = lambda **kw: auto_mod
@@ -426,10 +432,11 @@ class TestModularLoadComponentsOrderBalancedAndErrors:
             local_files_only=True,
         )
         assert dispatched["device_map"] == {"": 1}
-        assert pipe.hf_device_map == {"transformer": {"layers.0": 0}, "vae": 1}
+        assert pipe.hf_device_map == {"transformer": {"layer0": 0}, "vae": 1}
 
         pipe.unload_components(["transformer", "vae"])
         assert pipe.hf_device_map is None
+        assert not hasattr(auto_mod.layer0, "_hf_hook")
 
 
 class AutoencoderKLModelStub(torch.nn.Module):
