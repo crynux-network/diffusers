@@ -182,6 +182,15 @@ class OobleckDiagonalGaussianDistribution(object):
     def mode(self) -> torch.Tensor:
         return self.mean
 
+    def to(self, *args, **kwargs) -> "OobleckDiagonalGaussianDistribution":
+        self.parameters = self.parameters.to(*args, **kwargs)
+        self.mean = self.mean.to(*args, **kwargs)
+        self.scale = self.scale.to(*args, **kwargs)
+        self.std = self.std.to(*args, **kwargs)
+        self.var = self.var.to(*args, **kwargs)
+        self.logvar = self.logvar.to(*args, **kwargs)
+        return self
+
 
 @dataclass
 class AutoencoderOobleckOutput(BaseOutput):

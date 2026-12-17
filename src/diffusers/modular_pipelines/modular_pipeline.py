@@ -34,6 +34,7 @@ from ..models.auto_model import AutoModel
 from ..models.modeling_utils import ModelMixin
 from ..pipelines.pipeline_loading_utils import (
     LOADABLE_CLASSES,
+    _assign_components_to_devices,
     _fetch_class_library_tuple,
     _unwrap_model,
     filter_model_files,
@@ -2526,12 +2527,14 @@ class ModularPipeline(ConfigMixin, PushToHubMixin):
             workflow_component_names = {spec.name for spec in self.blocks.get_workflow(workflow).expected_components}
             names = [name for name in names if name in workflow_component_names]
 
-        components_to_load = {name for name in names if name in self._component_specs}
+        components_to_load = list(dict.fromkeys(name for name in names if name in self._component_specs))
         unknown_names = {name for name in names if name not in self._component_specs}
         if len(unknown_names) > 0:
             logger.warning(f"Unknown components will be ignored: {unknown_names}")
 
+        self._component_load_errors = {}
         components_to_register = {}
+        balanced_components: list[tuple[str, Any]] = []
         for name in components_to_load:
             spec = self._component_specs[name]
             component_load_kwargs = {}
@@ -2562,9 +2565,16 @@ class ModularPipeline(ConfigMixin, PushToHubMixin):
                 logger.info(f"Skipping component `{name}`: no pretrained model path specified.")
                 continue
 
+            requested_device_map = component_load_kwargs.get("device_map")
+            if requested_device_map == "balanced":
+                component_load_kwargs.pop("device_map", None)
+                balanced_max_memory = component_load_kwargs.pop("max_memory", None)
+                balanced_components.append((name, balanced_max_memory))
+
             try:
                 components_to_register[name] = spec.load(**component_load_kwargs)
-            except Exception:
+            except Exception as e:
+                self._component_load_errors[name] = e
                 tb = traceback.format_exc()
                 if trust_remote_code_stripped and "trust_remote_code" in tb:
                     warning_msg = (
@@ -2590,8 +2600,70 @@ class ModularPipeline(ConfigMixin, PushToHubMixin):
                     )
                 logger.warning(warning_msg)
 
+        balanced_device_map = {}
+        balanced_modules = {
+            name: components_to_register[name]
+            for name, _ in balanced_components
+            if name in components_to_register and isinstance(components_to_register[name], torch.nn.Module)
+        }
+        if balanced_modules:
+            if not is_accelerate_available():
+                raise ImportError("Please install accelerate to use `device_map='balanced'`.")
+            from accelerate import dispatch_model
+            from accelerate.hooks import remove_hook_from_module
+            from accelerate.utils import compute_module_sizes, get_max_memory
+
+            module_sizes = {name: compute_module_sizes(module)[""] for name, module in balanced_modules.items()}
+            module_sizes = dict(sorted(module_sizes.items(), key=lambda item: item[1], reverse=True))
+            explicit_max_memory = next((mm for _, mm in balanced_components if mm is not None), None)
+            avail_memory = get_max_memory(explicit_max_memory)
+            avail_memory = dict(sorted(avail_memory.items(), key=lambda item: item[1], reverse=True))
+            avail_memory = {k: v for k, v in avail_memory.items() if k != "cpu"}
+
+            if len(avail_memory) > 0:
+                device_id_component_mapping = _assign_components_to_devices(
+                    module_sizes, avail_memory, device_mapping_strategy="balanced"
+                )
+            else:
+                device_id_component_mapping = {"cpu": list(module_sizes.keys())}
+
+            for device_id, assigned_names in device_id_component_mapping.items():
+                for comp_name in assigned_names:
+                    sub_model = balanced_modules[comp_name]
+                    remove_hook_from_module(sub_model, recurse=True)
+                    skip_keys = (
+                        sub_model._skip_keys if getattr(sub_model, "_skip_keys", None) is not None else None
+                    )
+                    if device_id == "cpu":
+                        dispatch_model(
+                            sub_model,
+                            state_dict=sub_model.state_dict(),
+                            device_map={"": "cpu"},
+                            force_hooks=True,
+                            main_device=0,
+                            skip_keys=skip_keys,
+                        )
+                    else:
+                        dispatch_model(
+                            sub_model,
+                            device_map={"": device_id},
+                            force_hooks=True,
+                            skip_keys=skip_keys,
+                        )
+                    balanced_device_map[comp_name] = device_id
+
         # Register all components at once
         self.register_components(**components_to_register)
+
+        component_device_maps = {}
+        for comp_name, comp in self.components.items():
+            if comp_name in balanced_device_map:
+                component_device_maps[comp_name] = balanced_device_map[comp_name]
+            elif getattr(comp, "hf_device_map", None) is not None:
+                component_device_maps[comp_name] = comp.hf_device_map
+        if component_device_maps:
+            existing_map = self.hf_device_map if isinstance(self.hf_device_map, dict) else {}
+            self.hf_device_map = {**existing_map, **component_device_maps}
 
     def unload_components(self, names: list[str] | str):
         """
@@ -2620,6 +2692,14 @@ class ModularPipeline(ConfigMixin, PushToHubMixin):
             component = self.components.get(name)
             if component is None:
                 continue
+            if is_accelerate_available() and isinstance(component, torch.nn.Module) and hasattr(component, "_hf_hook"):
+                from accelerate.hooks import remove_hook_from_module
+
+                remove_hook_from_module(component, recurse=True)
+            if isinstance(self.hf_device_map, dict):
+                self.hf_device_map.pop(name, None)
+                if not self.hf_device_map:
+                    self.hf_device_map = None
             component_id = f"{name}_{id(component)}"
             self.register_components(**{name: None})
             del component

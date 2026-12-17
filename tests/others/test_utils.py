@@ -384,6 +384,171 @@ class TestApplyForwardHook:
         assert example.__name__ == "example"
         assert example.__doc__ == "Example method docstring."
 
+    def test_align_devices_hook_encode_decode_and_nested_forward(self):
+        from accelerate.hooks import AlignDevicesHook, add_hook_to_module
+
+        from diffusers import AutoencoderKL
+
+        vae = AutoencoderKL(
+            in_channels=3,
+            out_channels=3,
+            down_block_types=("DownEncoderBlock2D",),
+            up_block_types=("UpDecoderBlock2D",),
+            block_out_channels=(8,),
+            layers_per_block=1,
+            latent_channels=4,
+            norm_num_groups=4,
+        ).eval()
+
+        events = []
+
+        class RecordingAlignHook(AlignDevicesHook):
+            def pre_forward(self, module, *args, **kwargs):
+                res = super().pre_forward(module, *args, **kwargs)
+                events.append(("pre", self.input_device))
+                return res
+
+            def post_forward(self, module, output):
+                events.append(("post", self.input_device))
+                return super().post_forward(module, output)
+
+        hook = RecordingAlignHook(execution_device=torch.device("cpu"), io_same_device=True)
+        add_hook_to_module(vae, hook)
+
+        x = torch.randn(1, 3, 16, 16)
+        enc_out = vae.encode(x)
+        assert enc_out.latent_dist.mean.device == torch.device("cpu")
+        assert hook.input_device is None
+        assert events == [("pre", torch.device("cpu")), ("post", torch.device("cpu"))]
+
+        events.clear()
+        z = enc_out.latent_dist.mode()
+        dec_out = vae.decode(z)
+        assert dec_out.sample.device == torch.device("cpu")
+        assert hook.input_device is None
+        assert events == [("pre", torch.device("cpu")), ("post", torch.device("cpu"))]
+
+        # Nested `vae(x)` calls `self.encode` and `self.decode`; artificially seed a sentinel
+        # `input_device` to verify inner `apply_forward_hook` calls restore the outer `input_device`.
+        events.clear()
+
+        class OuterSentinelAlignHook(AlignDevicesHook):
+            def pre_forward(self, module, *args, **kwargs):
+                if self.input_device is None:
+                    self.input_device = torch.device("meta")
+                    return args, kwargs
+                return super().pre_forward(module, *args, **kwargs)
+
+            def post_forward(self, module, output):
+                events.append(("post", self.input_device))
+                if self.input_device == torch.device("meta"):
+                    self.input_device = None
+                    return output
+                return super().post_forward(module, output)
+
+        vae._hf_hook = OuterSentinelAlignHook(execution_device=torch.device("cpu"), io_same_device=True)
+        full_out = vae(x)
+        assert full_out.sample.shape == x.shape
+        # Inner encode and decode saw "cpu", while the outer forward retained its "meta" sentinel!
+        assert events == [
+            ("post", torch.device("cpu")),
+            ("post", torch.device("cpu")),
+            ("post", torch.device("meta")),
+        ]
+
+    def test_distribution_to_methods(self):
+        from diffusers.models.autoencoders.autoencoder_kl_minimax_h3_audio import (
+            MiniMaxH3AudioDiagonalGaussianDistribution,
+        )
+        from diffusers.models.autoencoders.autoencoder_oobleck import OobleckDiagonalGaussianDistribution
+        from diffusers.models.autoencoders.vae import DiagonalGaussianDistribution, IdentityDistribution
+
+        params = torch.zeros(1, 8, 4, 4, dtype=torch.float32)
+        diag = DiagonalGaussianDistribution(params).to(dtype=torch.float16)
+        assert diag.mean.dtype == torch.float16 and diag.std.dtype == torch.float16
+
+        ident = IdentityDistribution(params).to(dtype=torch.float16)
+        assert ident.mode().dtype == torch.float16
+
+        audio_dist = MiniMaxH3AudioDiagonalGaussianDistribution(
+            torch.zeros(1, 4, 8, dtype=torch.float32), torch.zeros(1, 4, 8, dtype=torch.float32)
+        ).to(dtype=torch.float16)
+        assert audio_dist.mean.dtype == torch.float16 and audio_dist.std.dtype == torch.float16
+
+        oobleck_dist = OobleckDiagonalGaussianDistribution(torch.zeros(1, 8, 4, dtype=torch.float32)).to(
+            dtype=torch.float16
+        )
+        assert oobleck_dist.mean.dtype == torch.float16 and oobleck_dist.std.dtype == torch.float16
+
+
+class TestHybridAutoBalancedDeviceMap:
+    def test_balanced_skips_passed_components_and_merges_hf_device_map(self, tmp_path, monkeypatch):
+        from diffusers import AutoencoderKL, DDIMScheduler, DDIMPipeline, UNet2DModel
+        from diffusers.pipelines import pipeline_loading_utils
+
+        unet = UNet2DModel(
+            sample_size=16,
+            in_channels=3,
+            out_channels=3,
+            layers_per_block=1,
+            block_out_channels=(8, 16),
+            down_block_types=("DownBlock2D", "DownBlock2D"),
+            up_block_types=("UpBlock2D", "UpBlock2D"),
+            norm_num_groups=4,
+        )
+        scheduler = DDIMScheduler()
+        pipe = DDIMPipeline(unet=unet, scheduler=scheduler)
+        pipe_dir = tmp_path / "ddim_pipe"
+        pipe.save_pretrained(pipe_dir)
+
+        vae = AutoencoderKL(
+            in_channels=3,
+            out_channels=3,
+            down_block_types=("DownEncoderBlock2D",),
+            up_block_types=("UpDecoderBlock2D",),
+            block_out_channels=(8,),
+            layers_per_block=1,
+            latent_channels=4,
+            norm_num_groups=4,
+        )
+        vae_dir = pipe_dir / "vae"
+        vae.save_pretrained(vae_dir)
+
+        # Simulate GPU 0 nearly full (because `unet` was already sharded there) and GPU 1 mostly free.
+        monkeypatch.setattr(
+            pipeline_loading_utils,
+            "get_max_memory",
+            lambda max_memory=None: {0: 1024, 1: 100 * 1024 * 1024},
+        )
+        assigned = pipeline_loading_utils._get_final_device_map(
+            device_map="balanced",
+            pipeline_class=DDIMPipeline,
+            passed_class_obj={"unet": unet},
+            init_dict={"unet": ("diffusers", "UNet2DModel"), "vae": ("diffusers", "AutoencoderKL")},
+            library="diffusers",
+            max_memory=None,
+            dtype=torch.float32,
+            cached_folder=str(pipe_dir),
+            local_files_only=True,
+        )
+        assert "unet" not in assigned
+        assert assigned == {"vae": 1}
+
+        pre_sharded_unet = UNet2DModel.from_pretrained(pipe_dir / "unet")
+        pre_sharded_unet.hf_device_map = {"conv_in": 0, "conv_out": 1}
+        monkeypatch.setattr(
+            pipeline_loading_utils,
+            "get_max_memory",
+            lambda max_memory=None: {},
+        )
+        loaded_pipe = DDIMPipeline.from_pretrained(
+            pipe_dir,
+            unet=pre_sharded_unet,
+            device_map="balanced",
+            local_files_only=True,
+        )
+        assert loaded_pipe.hf_device_map == {"unet": {"conv_in": 0, "conv_out": 1}}
+
 
 class TestTorchDeviceBackend:
     """Tests for :class:`diffusers.utils.torch_utils.TorchDeviceBackend` on the CPU backend."""

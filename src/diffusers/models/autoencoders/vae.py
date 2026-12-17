@@ -742,6 +742,14 @@ class DiagonalGaussianDistribution(object):
     def mode(self) -> torch.Tensor:
         return self.mean
 
+    def to(self, *args, **kwargs) -> "DiagonalGaussianDistribution":
+        self.parameters = self.parameters.to(*args, **kwargs)
+        self.mean = self.mean.to(*args, **kwargs)
+        self.logvar = self.logvar.to(*args, **kwargs)
+        self.std = self.std.to(*args, **kwargs)
+        self.var = self.var.to(*args, **kwargs)
+        return self
+
 
 class IdentityDistribution(object):
     def __init__(self, parameters: torch.Tensor):
@@ -752,6 +760,10 @@ class IdentityDistribution(object):
 
     def mode(self) -> torch.Tensor:
         return self.parameters
+
+    def to(self, *args, **kwargs) -> "IdentityDistribution":
+        self.parameters = self.parameters.to(*args, **kwargs)
+        return self
 
 
 class EncoderTiny(nn.Module):

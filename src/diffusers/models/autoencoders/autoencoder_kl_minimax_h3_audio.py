@@ -76,6 +76,12 @@ class MiniMaxH3AudioDiagonalGaussianDistribution:
         noise = randn_tensor(self.mean.shape, generator=generator, device=self.mean.device, dtype=self.mean.dtype)
         return self.mean + self.std * noise
 
+    def to(self, *args, **kwargs) -> "MiniMaxH3AudioDiagonalGaussianDistribution":
+        self.mean = self.mean.to(*args, **kwargs)
+        self.logs = self.logs.to(*args, **kwargs)
+        self.std = self.std.to(*args, **kwargs)
+        return self
+
 
 @dataclass
 class MiniMaxH3AudioEncoderOutput(BaseOutput):

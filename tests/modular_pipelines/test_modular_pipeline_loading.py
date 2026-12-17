@@ -344,3 +344,95 @@ class TestLoadFromLocalCopy:
         pipe.load_components(names=root_components, dtype=torch.float32, local_files_only=True)
         for name in root_components:
             assert getattr(pipe, name) is not None, f"{name} did not load from the local copy"
+
+
+class TestModularLoadComponentsOrderBalancedAndErrors:
+    def _make_empty_modular_pipe(self):
+        from diffusers.modular_pipelines import SequentialPipelineBlocks
+
+        class DummyBlocks(SequentialPipelineBlocks):
+            block_classes = []
+            block_names = []
+
+        return ModularPipeline(blocks=DummyBlocks())
+
+    def test_load_components_preserves_order_and_records_chained_error(self, tmp_path):
+        from huggingface_hub.utils import LocalEntryNotFoundError
+
+        pipe = self._make_empty_modular_pipe()
+        order = []
+
+        spec_a = ComponentSpec(name="comp_a", type_hint=AutoencoderKLModelStub, pretrained_model_name_or_path="a")
+        spec_b = ComponentSpec(name="comp_b", type_hint=AutoencoderKLModelStub, pretrained_model_name_or_path="b")
+        spec_missing = ComponentSpec(
+            name="missing",
+            type_hint=ControlNetModel,
+            pretrained_model_name_or_path=str(tmp_path / "does-not-exist"),
+        )
+        pipe._component_specs = {"comp_a": spec_a, "comp_b": spec_b, "missing": spec_missing}
+
+        orig_a = spec_a.load
+        orig_b = spec_b.load
+        spec_a.load = lambda **kw: (order.append("comp_a"), orig_a(**kw))[1]
+        spec_b.load = lambda **kw: (order.append("comp_b"), orig_b(**kw))[1]
+
+        pipe.load_components(names=["comp_b", "comp_a", "missing"], local_files_only=True)
+        assert order == ["comp_b", "comp_a"]
+        assert "missing" in pipe._component_load_errors
+        err = pipe._component_load_errors["missing"]
+        assert isinstance(err, ValueError)
+        assert isinstance(err.__cause__, (OSError, LocalEntryNotFoundError))
+
+    def test_load_components_balanced_dispatches_and_updates_hf_device_map(self, tmp_path, monkeypatch):
+        import accelerate
+        import accelerate.utils
+
+        from diffusers import AutoencoderKL
+
+        vae = AutoencoderKL(
+            in_channels=3,
+            out_channels=3,
+            down_block_types=("DownEncoderBlock2D",),
+            up_block_types=("UpDecoderBlock2D",),
+            block_out_channels=(8,),
+            layers_per_block=1,
+            latent_channels=4,
+            norm_num_groups=4,
+        )
+        vae_dir = tmp_path / "vae"
+        vae.save_pretrained(vae_dir)
+
+        pipe = self._make_empty_modular_pipe()
+        auto_mod = AutoencoderKLModelStub()
+        auto_mod.hf_device_map = {"layers.0": 0}
+        spec_auto = ComponentSpec(name="transformer", type_hint=AutoencoderKLModelStub, pretrained_model_name_or_path="x")
+        spec_vae = ComponentSpec(name="vae", type_hint=AutoencoderKL, pretrained_model_name_or_path=str(vae_dir))
+        spec_auto.load = lambda **kw: auto_mod
+        pipe._component_specs = {"transformer": spec_auto, "vae": spec_vae}
+
+        dispatched = {}
+
+        def fake_dispatch_model(model, device_map=None, **kwargs):
+            dispatched["device_map"] = device_map
+            model.hf_device_map = device_map
+            return model
+
+        monkeypatch.setattr(accelerate.utils, "get_max_memory", lambda max_memory=None: {0: 1024, 1: 50 * 1024 * 1024})
+        monkeypatch.setattr(accelerate, "dispatch_model", fake_dispatch_model)
+
+        pipe.load_components(
+            names=["transformer", "vae"],
+            device_map={"transformer": "auto", "vae": "balanced"},
+            local_files_only=True,
+        )
+        assert dispatched["device_map"] == {"": 1}
+        assert pipe.hf_device_map == {"transformer": {"layers.0": 0}, "vae": 1}
+
+        pipe.unload_components(["transformer", "vae"])
+        assert pipe.hf_device_map is None
+
+
+class AutoencoderKLModelStub(torch.nn.Module):
+    @classmethod
+    def from_pretrained(cls, *args, **kwargs):
+        return cls()

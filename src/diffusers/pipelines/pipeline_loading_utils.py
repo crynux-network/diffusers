@@ -670,7 +670,7 @@ def _assign_components_to_devices(
 
         # If the GPU doesn't fit the current component offload to the CPU.
         if component_memory > curr_device_memory:
-            device_id_component_mapping["cpu"] = [component]
+            device_id_component_mapping.setdefault("cpu", []).append(component)
         else:
             if device_id not in device_id_component_mapping:
                 device_id_component_mapping[device_id] = [component]
@@ -714,8 +714,7 @@ def _get_final_device_map(device_map, pipeline_class, passed_class_obj, init_dic
                 name,
                 is_pipeline_module,
             )
-            with accelerate.init_empty_weights():
-                loaded_sub_model = passed_class_obj[name]
+            continue
 
         else:
             sub_model_dtype = (

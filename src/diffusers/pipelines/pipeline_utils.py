@@ -1096,7 +1096,16 @@ class DiffusionPipeline(ConfigMixin, PushToHubMixin):
         # 12. Save where the model was instantiated from
         model.register_to_config(_name_or_path=pretrained_model_name_or_path)
         if device_map is not None:
-            setattr(model, "hf_device_map", final_device_map)
+            merged_device_map = dict(final_device_map) if isinstance(final_device_map, dict) else final_device_map
+            if isinstance(merged_device_map, dict) or merged_device_map is None:
+                passed_device_maps = {
+                    name: obj.hf_device_map
+                    for name, obj in passed_class_obj.items()
+                    if getattr(obj, "hf_device_map", None) is not None
+                }
+                if passed_device_maps:
+                    merged_device_map = {**passed_device_maps, **(merged_device_map or {})}
+            setattr(model, "hf_device_map", merged_device_map)
         if quantization_config is not None:
             setattr(model, "quantization_config", quantization_config)
         return model

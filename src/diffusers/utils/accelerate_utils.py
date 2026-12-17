@@ -35,8 +35,26 @@ def apply_forward_hook(method):
 
     @functools.wraps(method)
     def wrapper(self, *args, **kwargs):
-        if hasattr(self, "_hf_hook") and hasattr(self._hf_hook, "pre_forward"):
-            self._hf_hook.pre_forward(self)
-        return method(self, *args, **kwargs)
+        hook = getattr(self, "_hf_hook", None)
+        if hook is None:
+            return method(self, *args, **kwargs)
+
+        saved_input_devices = []
+        if hasattr(hook, "input_device"):
+            saved_input_devices.append((hook, hook.input_device))
+        for sub_hook in getattr(hook, "hooks", ()):
+            if hasattr(sub_hook, "input_device"):
+                saved_input_devices.append((sub_hook, sub_hook.input_device))
+
+        try:
+            if hasattr(hook, "pre_forward"):
+                args, kwargs = hook.pre_forward(self, *args, **kwargs)
+            output = method(self, *args, **kwargs)
+            if hasattr(hook, "post_forward"):
+                output = hook.post_forward(self, output)
+            return output
+        finally:
+            for target_hook, prev_device in saved_input_devices:
+                target_hook.input_device = prev_device
 
     return wrapper

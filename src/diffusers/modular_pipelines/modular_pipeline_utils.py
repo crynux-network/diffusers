@@ -326,7 +326,7 @@ class ComponentSpec:
             try:
                 component = AutoModel.from_pretrained(pretrained_model_name_or_path, **load_kwargs, **kwargs)
             except Exception as e:
-                raise ValueError(f"Unable to load {self.name} without `type_hint`: {e}")
+                raise ValueError(f"Unable to load {self.name} without `type_hint`: {e}") from e
             # update type_hint if AutoModel load successfully
             self.type_hint = component.__class__
         else:
@@ -346,7 +346,7 @@ class ComponentSpec:
             try:
                 component = load_method(pretrained_model_name_or_path, **load_kwargs, **kwargs)
             except Exception as e:
-                raise ValueError(f"Unable to load {self.name} using load method: {e}")
+                raise ValueError(f"Unable to load {self.name} using load method: {e}") from e
 
         self.pretrained_model_name_or_path = pretrained_model_name_or_path
         for k, v in load_kwargs.items():
